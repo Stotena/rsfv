@@ -1,0 +1,326 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::checksum::{checksum_file, Algorithm};
+
+/// A single filename/checksum pair parsed from a checksum file.
+#[derive(Debug, Clone)]
+pub struct ChecksumEntry {
+    pub filename: String,
+    pub checksum: String,
+}
+
+/// Infer the algorithm from a checksum file extension.
+pub fn detect_algorithm(path: &Path) -> Algorithm {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(Algorithm::from_extension)
+        .unwrap_or(Algorithm::Crc32)
+}
+
+/// Parse a `.sfv`, `.crc` or `.md5` file into entries.
+pub fn parse_checksum_file(path: &Path) -> io::Result<(Algorithm, Vec<ChecksumEntry>)> {
+    let algorithm = detect_algorithm(path);
+    let bytes = fs::read(path)?;
+    let content = decode_text(&bytes);
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+
+    let mut entries = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(entry) = parse_line(line, algorithm) {
+            entries.push(entry);
+        }
+    }
+
+    Ok((algorithm, entries))
+}
+
+/// Decode a checksum file as UTF-8, UTF-16 LE or UTF-16 BE. Windows tools
+/// occasionally write the latter two, so handle their byte-order marks.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_be_bytes(*chunk))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn parse_line(line: &str, algorithm: Algorithm) -> Option<ChecksumEntry> {
+    match algorithm {
+        Algorithm::Crc32 => {
+            let split = line.rfind(char::is_whitespace)?;
+            let filename = line[..split].trim_end();
+            let checksum = line[split..].trim();
+            if filename.is_empty() || !is_hex(checksum, 8) {
+                return None;
+            }
+            Some(ChecksumEntry {
+                filename: String::from(filename),
+                checksum: checksum.to_ascii_uppercase(),
+            })
+        }
+        Algorithm::Md5 => {
+            // Standard md5sum style: `<hash>  <filename>` or `<hash> *<filename>`.
+            if let Some((first, rest)) = split_first_token(line) {
+                if is_hex(first, 32) {
+                    let filename = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '*');
+                    if !filename.is_empty() {
+                        return Some(ChecksumEntry {
+                            filename: String::from(filename),
+                            checksum: first.to_ascii_lowercase(),
+                        });
+                    }
+                }
+            }
+
+            // QuickSFV-ish style: `<filename> <hash>`.
+            let split = line.rfind(char::is_whitespace)?;
+            let filename = line[..split].trim_end();
+            let checksum = line[split..].trim();
+            if filename.is_empty() || !is_hex(checksum, 32) {
+                return None;
+            }
+            Some(ChecksumEntry {
+                filename: String::from(filename),
+                checksum: checksum.to_ascii_lowercase(),
+            })
+        }
+    }
+}
+
+fn split_first_token(line: &str) -> Option<(&str, &str)> {
+    let split = line.find(char::is_whitespace)?;
+    Some((&line[..split], &line[split..]))
+}
+
+fn is_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Resolve a filename from a checksum file against its base directory.
+/// Backslashes are normalized on non-Windows platforms so Windows-produced
+/// checksum files still work.
+pub fn resolve_path(base: &Path, name: &str) -> PathBuf {
+    let normalized = if cfg!(windows) {
+        String::from(name)
+    } else {
+        name.replace('\\', "/")
+    };
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// Create a new checksum file from a list of files.
+pub fn create_checksum_file(
+    files: &[PathBuf],
+    output: &Path,
+    algorithm: Algorithm,
+) -> io::Result<()> {
+    let output_dir = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut content = String::new();
+
+    content.push_str("; Generated by RSFV v");
+    content.push_str(env!("CARGO_PKG_VERSION"));
+    content.push('\n');
+    content.push_str(";\n");
+
+    for file in files {
+        let checksum = checksum_file(file, algorithm)?;
+        let name = relative_name(file, output_dir);
+        match algorithm {
+            Algorithm::Crc32 => {
+                content.push_str(&name);
+                content.push(' ');
+                content.push_str(&checksum);
+            }
+            Algorithm::Md5 => {
+                content.push_str(&checksum);
+                content.push_str(" *");
+                content.push_str(&name);
+            }
+        }
+        content.push('\n');
+    }
+
+    fs::write(output, content)
+}
+
+fn relative_name(file: &Path, output_dir: &Path) -> String {
+    if let Ok(relative) = file.strip_prefix(output_dir) {
+        return relative.to_string_lossy().into_owned();
+    }
+
+    // The selected file may live outside the checksum file's directory.
+    // Prefer a path relative to the output so the list still verifies.
+    if let (Ok(file_abs), Ok(dir_abs)) =
+        (std::path::absolute(file), std::path::absolute(output_dir))
+    {
+        if let Some(relative) = make_relative(&dir_abs, &file_abs) {
+            return relative.to_string_lossy().into_owned();
+        }
+    }
+
+    file.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file.to_string_lossy().into_owned())
+}
+
+fn make_relative(base: &Path, target: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let base_parts: Vec<Component<'_>> = base.components().collect();
+    let target_parts: Vec<Component<'_>> = target.components().collect();
+
+    // Different drives or namespaces cannot be expressed relatively.
+    if base_parts.first() != target_parts.first() {
+        return Some(target.to_path_buf());
+    }
+
+    let mut shared = 0;
+    while shared < base_parts.len()
+        && shared < target_parts.len()
+        && base_parts[shared] == target_parts[shared]
+    {
+        shared += 1;
+    }
+
+    let mut relative = PathBuf::new();
+    for _ in shared..base_parts.len() {
+        relative.push("..");
+    }
+    for component in &target_parts[shared..] {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rsfv-test-{}-{}", std::process::id(), name));
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_sfv_with_comments_and_spaces() {
+        let path = temp_file("parse.sfv", "; generated\n\nhello world.txt 3610A686\n");
+        let (algorithm, entries) = parse_checksum_file(&path).unwrap();
+        assert_eq!(algorithm, Algorithm::Crc32);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "hello world.txt");
+        assert_eq!(entries[0].checksum, "3610A686");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn parses_md5_in_both_orders() {
+        let path = temp_file(
+            "parse.md5",
+            "5d41402abc4b2a76b9719d911017c592 *hello.txt\n\
+             hello.txt 5d41402abc4b2a76b9719d911017c592\n",
+        );
+        let (algorithm, entries) = parse_checksum_file(&path).unwrap();
+        assert_eq!(algorithm, Algorithm::Md5);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].filename, "hello.txt");
+        assert_eq!(entries[0].checksum, "5d41402abc4b2a76b9719d911017c592");
+        assert_eq!(entries[1].filename, "hello.txt");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn create_and_parse_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rsfv-test-roundtrip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello.txt");
+        fs::write(&file, b"hello").unwrap();
+        let output = dir.join("checksums.sfv");
+
+        create_checksum_file(&[file], &output, Algorithm::Crc32).unwrap();
+        let (algorithm, entries) = parse_checksum_file(&output).unwrap();
+
+        assert_eq!(algorithm, Algorithm::Crc32);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "hello.txt");
+        assert_eq!(entries[0].checksum, "3610A686");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_utf16_and_bom_files() {
+        let dir = std::env::temp_dir().join(format!("rsfv-test-utf16-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "hello.txt 3610A686\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf16_path = dir.join("utf16.sfv");
+        fs::write(&utf16_path, utf16).unwrap();
+
+        let (_, entries) = parse_checksum_file(&utf16_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "hello.txt");
+        assert_eq!(entries[0].checksum, "3610A686");
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(b"hello.txt 3610A686\n");
+        let bom_path = dir.join("bom.sfv");
+        fs::write(&bom_path, utf8_bom).unwrap();
+
+        let (_, entries) = parse_checksum_file(&bom_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "hello.txt");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_from_subdirectory_keeps_relative_path() {
+        let dir = std::env::temp_dir().join(format!("rsfv-test-subdir-{}", std::process::id()));
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let file = data.join("hello.txt");
+        fs::write(&file, b"hello").unwrap();
+        let output = dir.join("checksums.sfv");
+
+        create_checksum_file(&[file], &output, Algorithm::Crc32).unwrap();
+        let (_, entries) = parse_checksum_file(&output).unwrap();
+
+        let expected = Path::new("data")
+            .join("hello.txt")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(entries[0].filename, expected);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

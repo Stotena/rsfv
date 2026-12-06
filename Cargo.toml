@@ -1,0 +1,60 @@
+[package]
+name = "rsfv"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, minimal QuickSFV-compatible checksum verifier"
+license = "MIT"
+repository = "https://github.com/stotena/rsfv"
+readme = "README.md"
+keywords = ["sfv", "md5", "checksum", "verify", "quicksfv"]
+categories = ["command-line-utilities"]
+exclude = ["samples/*", "SampleUse/*"]
+
+[lib]
+name = "rsfv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsfv"
+path = "src/main.rs"
+
+[[bin]]
+name = "rsfv-cli"
+path = "src/bin/rsfv-cli.rs"
+
+[dependencies]
+crc32fast = "1.5"
+md5 = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Controls",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true
+debug = false
+incremental = false
+
+# Keep the hash kernels fast while the UI stays small.
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.md5]
+opt-level = 3
+
+[build-dependencies]
+embed-resource = "3"

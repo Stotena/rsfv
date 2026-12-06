@@ -1,0 +1,7 @@
+/target/
+/samples/
+/SampleUse/
+
+*.pdb
+*.user
+Thumbs.db
